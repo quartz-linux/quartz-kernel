@@ -1,0 +1,27 @@
+diff --git a/arch/arm64/boot/dts/qcom/x1e80100-google-quartz.dts b/arch/arm64/boot/dts/qcom/x1e80100-google-quartz.dts
+index e4387abbd..d8f362f59 100644
+--- a/arch/arm64/boot/dts/qcom/x1e80100-google-quartz.dts
++++ b/arch/arm64/boot/dts/qcom/x1e80100-google-quartz.dts
+@@ -1113,6 +1113,22 @@ &gpu_zap_shader {
+ 	status = "disabled";
+ };
+ 
++/*
++ * The video codec only takes firmware signed with the Chrome OS key, so
++ * this is the image from the stock vendor partition. At EL2 there is no
++ * hypervisor to map that image for the firmware's own stream, so the
++ * driver does it, through the video-firmware node.
++ */
++&iris {
++	firmware-name = "qcom/x1e80100/google/quartz/vpu30_4v.mbn";
++
++	status = "okay";
++
++	video-firmware {
++		iommus = <&apps_smmu 0x1942 0x0>;
++	};
++};
++
+ &mdss {
+ 	status = "okay";
+ };

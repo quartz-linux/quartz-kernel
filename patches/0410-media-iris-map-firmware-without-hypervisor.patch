@@ -1,0 +1,294 @@
+diff --git a/drivers/media/platform/qcom/iris/iris_core.h b/drivers/media/platform/qcom/iris/iris_core.h
+index 3e4cf652b..93293447b 100644
+--- a/drivers/media/platform/qcom/iris/iris_core.h
++++ b/drivers/media/platform/qcom/iris/iris_core.h
+@@ -34,6 +34,8 @@ enum domain_type {
+ 	DECODER	= BIT(1),
+ };
+ 
++struct iommu_domain;
++struct qcom_pas_context;
+ struct qcom_ubwc_cfg_data;
+ 
+ /**
+@@ -82,6 +84,9 @@ struct qcom_ubwc_cfg_data;
+  * @inst_fw_caps_dec: an array of supported instance capabilities by decoder
+  * @inst_fw_caps_enc: an array of supported instance capabilities by encoder
+  * @iova_state: a pointer to an array of dma_iova_state entries reserved for restricted IOVA region
++ * @fw_dev: device for the firmware's own iommu stream, only set without a hypervisor
++ * @fw_domain: iommu domain the firmware image is mapped into
++ * @pas_ctx: PAS context used to load and authenticate the firmware
+  */
+ 
+ struct iris_core {
+@@ -129,6 +134,9 @@ struct iris_core {
+ 	struct platform_inst_fw_cap		inst_fw_caps_dec[INST_FW_CAP_MAX];
+ 	struct platform_inst_fw_cap		inst_fw_caps_enc[INST_FW_CAP_MAX];
+ 	struct dma_iova_state			*iova_state;
++	struct device				*fw_dev;
++	struct iommu_domain			*fw_domain;
++	struct qcom_pas_context			*pas_ctx;
+ };
+ 
+ int iris_core_init(struct iris_core *core);
+diff --git a/drivers/media/platform/qcom/iris/iris_firmware.c b/drivers/media/platform/qcom/iris/iris_firmware.c
+index ea9654dd6..7d1b87e0d 100644
+--- a/drivers/media/platform/qcom/iris/iris_firmware.c
++++ b/drivers/media/platform/qcom/iris/iris_firmware.c
+@@ -6,8 +6,11 @@
+ #include <linux/firmware.h>
+ #include <linux/firmware/qcom/qcom_pas.h>
+ #include <linux/firmware/qcom/qcom_scm.h>
++#include <linux/iommu.h>
+ #include <linux/of_address.h>
++#include <linux/of_device.h>
+ #include <linux/of_reserved_mem.h>
++#include <linux/platform_device.h>
+ #include <linux/soc/qcom/mdt_loader.h>
+ 
+ #include "iris_core.h"
+@@ -17,48 +20,134 @@
+ 
+ #define MAX_FIRMWARE_NAME_SIZE	128
+ 
++/* the firmware is linked to run from address 0 of its own stream */
++#define IRIS_FW_START_ADDR			0
++
++/*
++ * Under gunyah the hypervisor maps the firmware image for the firmware's
++ * stream ID. Without it (linux at EL2) nobody does, so a "video-firmware"
++ * child node carrying that stream ID tells us to do it ourselves, the same
++ * way venus does on chrome os devices.
++ */
++int iris_fw_init(struct iris_core *core)
++{
++	struct platform_device_info info = {};
++	struct platform_device *pdev;
++	struct iommu_domain *domain;
++	struct device_node *np;
++	int ret;
++
++	np = of_get_child_by_name(core->dev->of_node, "video-firmware");
++	if (!np)
++		return 0;
++
++	info.fwnode = of_fwnode_handle(np);
++	info.parent = core->dev;
++	info.name = np->name;
++	info.dma_mask = DMA_BIT_MASK(32);
++
++	pdev = platform_device_register_full(&info);
++	if (IS_ERR(pdev)) {
++		of_node_put(np);
++		return PTR_ERR(pdev);
++	}
++
++	ret = of_dma_configure(&pdev->dev, np, true);
++	of_node_put(np);
++	if (ret)
++		goto err_unregister;
++
++	domain = iommu_paging_domain_alloc(&pdev->dev);
++	if (IS_ERR(domain)) {
++		ret = PTR_ERR(domain);
++		goto err_unregister;
++	}
++
++	ret = iommu_attach_device(domain, &pdev->dev);
++	if (ret)
++		goto err_domain_free;
++
++	core->fw_dev = &pdev->dev;
++	core->fw_domain = domain;
++
++	return 0;
++
++err_domain_free:
++	iommu_domain_free(domain);
++err_unregister:
++	platform_device_unregister(pdev);
++
++	return ret;
++}
++
++void iris_fw_deinit(struct iris_core *core)
++{
++	if (!core->fw_dev)
++		return;
++
++	iommu_detach_device(core->fw_domain, core->fw_dev);
++	iommu_domain_free(core->fw_domain);
++	platform_device_unregister(to_platform_device(core->fw_dev));
++	core->fw_domain = NULL;
++	core->fw_dev = NULL;
++}
++
++static void iris_fw_unmap(struct iris_core *core)
++{
++	if (core->fw_domain)
++		iommu_unmap(core->fw_domain, IRIS_FW_START_ADDR, core->pas_ctx->mem_size);
++}
++
+ static int iris_load_fw_to_memory(struct iris_core *core, const char *fw_name)
+ {
+ 	const struct firmware *firmware = NULL;
+ 	struct device *dev = core->dev;
+ 	struct resource res;
+-	phys_addr_t mem_phys;
+-	size_t res_size;
+ 	ssize_t fw_size;
+-	void *mem_virt;
+ 	int ret;
+ 
+ 	if (strlen(fw_name) >= MAX_FIRMWARE_NAME_SIZE - 4)
+ 		return -EINVAL;
+ 
+-	ret = of_reserved_mem_region_to_resource(dev->of_node, 0, &res);
+-	if (ret)
+-		return ret;
++	if (!core->pas_ctx) {
++		struct qcom_pas_context *ctx;
++
++		ret = of_reserved_mem_region_to_resource(dev->of_node, 0, &res);
++		if (ret)
++			return ret;
++
++		ctx = devm_qcom_pas_context_alloc(dev, IRIS_PAS_ID, res.start,
++						  resource_size(&res));
++		if (IS_ERR(ctx))
++			return PTR_ERR(ctx);
+ 
+-	mem_phys = res.start;
+-	res_size = resource_size(&res);
++		/* without a hypervisor it's on us to share memory with trustzone */
++		ctx->use_tzmem = !!core->fw_dev;
++		core->pas_ctx = ctx;
++	}
+ 
+ 	ret = request_firmware(&firmware, fw_name, dev);
+ 	if (ret)
+ 		return ret;
+ 
+ 	fw_size = qcom_mdt_get_size(firmware);
+-	if (fw_size < 0 || res_size < (size_t)fw_size) {
++	if (fw_size < 0 || core->pas_ctx->mem_size < (size_t)fw_size) {
+ 		ret = -EINVAL;
+ 		goto err_release_fw;
+ 	}
+ 
+-	mem_virt = memremap(mem_phys, res_size, MEMREMAP_WC);
+-	if (!mem_virt) {
+-		ret = -ENOMEM;
++	ret = qcom_mdt_pas_load(core->pas_ctx, firmware, fw_name, NULL);
++	if (ret)
+ 		goto err_release_fw;
+-	}
+ 
+-	ret = qcom_mdt_load(dev, firmware, fw_name,
+-			    IRIS_PAS_ID, mem_virt, mem_phys, res_size, NULL);
++	if (core->fw_domain)
++		ret = iommu_map(core->fw_domain, IRIS_FW_START_ADDR,
++				core->pas_ctx->mem_phys, core->pas_ctx->mem_size,
++				IOMMU_READ | IOMMU_WRITE | IOMMU_PRIV, GFP_KERNEL);
+ 
+-	memunmap(mem_virt);
+ err_release_fw:
++	if (ret)
++		qcom_pas_metadata_release(core->pas_ctx);
+ 	release_firmware(firmware);
+ 
+ 	return ret;
+@@ -81,9 +170,11 @@ int iris_fw_load(struct iris_core *core)
+ 		return -ENOMEM;
+ 	}
+ 
+-	ret = qcom_pas_auth_and_reset(IRIS_PAS_ID);
++	ret = qcom_pas_prepare_and_auth_reset(core->pas_ctx);
++	qcom_pas_metadata_release(core->pas_ctx);
+ 	if (ret)  {
+ 		dev_err(core->dev, "auth and reset failed: %d\n", ret);
++		iris_fw_unmap(core);
+ 		return ret;
+ 	}
+ 
+@@ -96,6 +187,7 @@ int iris_fw_load(struct iris_core *core)
+ 		if (ret) {
+ 			dev_err(core->dev, "qcom_scm_mem_protect_video_var failed: %d\n", ret);
+ 			qcom_pas_shutdown(IRIS_PAS_ID);
++			iris_fw_unmap(core);
+ 			return ret;
+ 		}
+ 	}
+@@ -105,7 +197,12 @@ int iris_fw_load(struct iris_core *core)
+ 
+ int iris_fw_unload(struct iris_core *core)
+ {
+-	return qcom_pas_shutdown(IRIS_PAS_ID);
++	int ret;
++
++	ret = qcom_pas_shutdown(IRIS_PAS_ID);
++	iris_fw_unmap(core);
++
++	return ret;
+ }
+ 
+ int iris_set_hw_state(struct iris_core *core, bool resume)
+diff --git a/drivers/media/platform/qcom/iris/iris_firmware.h b/drivers/media/platform/qcom/iris/iris_firmware.h
+index e833ecd34..86b3a098b 100644
+--- a/drivers/media/platform/qcom/iris/iris_firmware.h
++++ b/drivers/media/platform/qcom/iris/iris_firmware.h
+@@ -8,6 +8,8 @@
+ 
+ struct iris_core;
+ 
++int iris_fw_init(struct iris_core *core);
++void iris_fw_deinit(struct iris_core *core);
+ int iris_fw_load(struct iris_core *core);
+ int iris_fw_unload(struct iris_core *core);
+ int iris_set_hw_state(struct iris_core *core, bool resume);
+diff --git a/drivers/media/platform/qcom/iris/iris_probe.c b/drivers/media/platform/qcom/iris/iris_probe.c
+index 5e5d77736..7f90c5871 100644
+--- a/drivers/media/platform/qcom/iris/iris_probe.c
++++ b/drivers/media/platform/qcom/iris/iris_probe.c
+@@ -14,6 +14,7 @@
+ 
+ #include "iris_core.h"
+ #include "iris_ctrls.h"
++#include "iris_firmware.h"
+ #include "iris_vidc.h"
+ 
+ static int iris_init_icc(struct iris_core *core)
+@@ -262,6 +263,8 @@ static void iris_remove(struct platform_device *pdev)
+ 
+ 	iris_unreserve_iova_region(core->dev, core->iova_state);
+ 
++	iris_fw_deinit(core);
++
+ 	mutex_destroy(&core->lock);
+ }
+ 
+@@ -326,10 +329,14 @@ static int iris_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	ret = iris_fw_init(core);
++	if (ret)
++		return ret;
++
+ 	ret = iris_reserve_iova_region(dev, &core->iova_state, IRIS_NP_RESERVE_IOVA_START,
+ 				       IRIS_NP_RESERVE_IOVA_SIZE);
+ 	if (ret)
+-		return ret;
++		goto err_fw_deinit;
+ 
+ 	iris_session_init_caps(core);
+ 
+@@ -372,6 +379,8 @@ static int iris_probe(struct platform_device *pdev)
+ 	v4l2_device_unregister(&core->v4l2_dev);
+ err_unresv_iova_region:
+ 	iris_unreserve_iova_region(dev, core->iova_state);
++err_fw_deinit:
++	iris_fw_deinit(core);
+ 
+ 	return ret;
+ }

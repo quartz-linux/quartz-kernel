@@ -1,0 +1,95 @@
+ASoC: qcom: x1e80100: keep quartz out of deep cpu idle while audio runs
+
+on the google quartz board (hp googlebook 14) playback and capture drop out
+constantly on an idle machine: the stream position stops for up to half a
+second at a time. it only happens while the cpu clusters use their deepest
+idle state (cluster-sleep-1), 0 dropouts in 23 s with that state blocked
+against 50 to 200 without. network round trips only show the expected few
+ms of wake-up latency, so wake-ups work in general and the cause is on the
+audio dsp side, not understood yet.
+
+hold a 3 ms cpu latency request while any stream on the card is open. this
+goes on top of 0300.
+
+--- a/sound/soc/qcom/x1e80100.c
++++ b/sound/soc/qcom/x1e80100.c
+@@ -3,7 +3,9 @@
+ 
+ #include <dt-bindings/sound/qcom,q6afe.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_qos.h>
+ #include <linux/soundwire/sdw.h>
+ #include <sound/pcm.h>
+ #include <sound/jack.h>
+@@ -21,8 +23,21 @@
+ 	struct snd_soc_jack jack;
+ 	struct snd_soc_jack dp_jack[8];
+ 	bool jack_setup;
++	bool limit_cpu_idle;
++	unsigned int cpu_idle_users;
++	struct pm_qos_request cpu_idle_qos;
+ };
+ 
++/*
++ * on the google quartz board the dsp stops moving audio data for up to half a
++ * second at a time while the cpu clusters sit in their deepest idle state
++ * (cluster-sleep-1), which gives constant dropouts on an otherwise idle
++ * machine. why isn't known. alsa's own latency request is the period time,
++ * too long to keep the cpus out of that state, so hold a tighter one while
++ * any stream on the card is open. 3 ms still allows cluster-sleep-0.
++ */
++#define QUARTZ_CPU_LATENCY_US	3000
++
+ /* Set when the topology provides DSP speaker protection for the WSA speakers */
+ static bool speaker_protection;
+ module_param(speaker_protection, bool, 0444);
+@@ -193,9 +208,37 @@
+ 	return qcom_snd_sdw_hw_free(substream, &data->stream_prepared[cpu_dai->id]);
+ }
+ 
++static int x1e80100_snd_startup(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct x1e80100_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++	int ret;
++
++	ret = qcom_snd_sdw_startup(substream);
++	if (ret)
++		return ret;
++
++	/* startup and shutdown of every link run under the card's pcm mutex */
++	if (data->limit_cpu_idle && !data->cpu_idle_users++)
++		cpu_latency_qos_add_request(&data->cpu_idle_qos, QUARTZ_CPU_LATENCY_US);
++
++	return 0;
++}
++
++static void x1e80100_snd_shutdown(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct x1e80100_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++
++	if (data->limit_cpu_idle && !--data->cpu_idle_users)
++		cpu_latency_qos_remove_request(&data->cpu_idle_qos);
++
++	qcom_snd_sdw_shutdown(substream);
++}
++
+ static const struct snd_soc_ops x1e80100_be_ops = {
+-	.startup = qcom_snd_sdw_startup,
+-	.shutdown = qcom_snd_sdw_shutdown,
++	.startup = x1e80100_snd_startup,
++	.shutdown = x1e80100_snd_shutdown,
+ 	.hw_free = x1e80100_snd_hw_free,
+ 	.prepare = x1e80100_snd_prepare,
+ };
+@@ -240,6 +283,7 @@
+ 		return ret;
+ 
+ 	card->driver_name = of_device_get_match_data(dev);
++	data->limit_cpu_idle = of_machine_is_compatible("google,quartz");
+ 	x1e80100_add_be_ops(card);
+ 
+ 	return devm_snd_soc_register_card(dev, card);

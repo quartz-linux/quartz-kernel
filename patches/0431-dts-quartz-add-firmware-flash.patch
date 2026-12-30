@@ -1,0 +1,114 @@
+diff --git a/Documentation/devicetree/bindings/spi/qcom,spi-qcom-qspi.yaml b/Documentation/devicetree/bindings/spi/qcom,spi-qcom-qspi.yaml
+index ee2199027..07d4721af 100644
+--- a/Documentation/devicetree/bindings/spi/qcom,spi-qcom-qspi.yaml
++++ b/Documentation/devicetree/bindings/spi/qcom,spi-qcom-qspi.yaml
+@@ -21,6 +21,7 @@ properties:
+           - qcom,sc7180-qspi
+           - qcom,sc7280-qspi
+           - qcom,sdm845-qspi
++          - qcom,x1e80100-qspi
+ 
+       - const: qcom,qspi-v1
+ 
+diff --git a/arch/arm64/boot/dts/qcom/hamoa.dtsi b/arch/arm64/boot/dts/qcom/hamoa.dtsi
+index 8a96ea1bd..194d5b3da 100644
+--- a/arch/arm64/boot/dts/qcom/hamoa.dtsi
++++ b/arch/arm64/boot/dts/qcom/hamoa.dtsi
+@@ -4891,6 +4891,30 @@ opp-202000000 {
+ 			};
+ 		};
+ 
++		qspi: spi@88dc000 {
++			compatible = "qcom,x1e80100-qspi", "qcom,qspi-v1";
++			reg = <0 0x088dc000 0 0x1000>;
++
++			interrupts = <GIC_SPI 297 IRQ_TYPE_LEVEL_HIGH>;
++
++			clocks = <&gcc GCC_QSPI_AHB_CLK>,
++				 <&gcc GCC_QSPI_CORE_CLK>;
++			clock-names = "iface",
++				      "core";
++
++			interconnects = <&aggre1_noc MASTER_QSPI_0 QCOM_ICC_TAG_ALWAYS
++					 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>,
++					<&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
++					 &config_noc SLAVE_QSPI_0 QCOM_ICC_TAG_ACTIVE_ONLY>;
++			interconnect-names = "qspi-memory",
++					     "qspi-config";
++
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			status = "disabled";
++		};
++
+ 		usb_2_hsphy: phy@88e0000 {
+ 			compatible = "qcom,x1e80100-snps-eusb2-phy",
+ 				     "qcom,sm8550-snps-eusb2-phy";
+@@ -6739,6 +6763,34 @@ rx-pins {
+ 				};
+ 			};
+ 
++			qspi_clk: qspi-clk-state {
++				pins = "gpio127";
++				function = "qspi0_clk";
++				drive-strength = <6>;
++				bias-pull-down;
++			};
++
++			qspi_cs0: qspi-cs0-state {
++				pins = "gpio132";
++				function = "qspi0_cs0";
++				drive-strength = <6>;
++				bias-disable;
++			};
++
++			qspi_data0: qspi-data0-state {
++				pins = "gpio128";
++				function = "qspi00";
++				drive-strength = <6>;
++				bias-pull-down;
++			};
++
++			qspi_data1: qspi-data1-state {
++				pins = "gpio129";
++				function = "qspi01";
++				drive-strength = <6>;
++				bias-pull-down;
++			};
++
+ 			sdc2_default: sdc2-default-state {
+ 				clk-pins {
+ 					pins = "sdc2_clk";
+diff --git a/arch/arm64/boot/dts/qcom/x1e80100-google-quartz.dts b/arch/arm64/boot/dts/qcom/x1e80100-google-quartz.dts
+index d8f362f59..d5bc6f42f 100644
+--- a/arch/arm64/boot/dts/qcom/x1e80100-google-quartz.dts
++++ b/arch/arm64/boot/dts/qcom/x1e80100-google-quartz.dts
+@@ -1082,6 +1082,27 @@ tpm@50 {
+ 	};
+ };
+ 
++/*
++ * the 32 MB firmware chip. no iommus on purpose, so the controller driver
++ * stays in fifo mode. only the top 24 MB (the two updatable firmware slots)
++ * is writable, the rest is hardware write protected.
++ */
++&qspi {
++	pinctrl-0 = <&qspi_clk>, <&qspi_cs0>, <&qspi_data0>, <&qspi_data1>;
++	pinctrl-names = "default";
++
++	status = "okay";
++
++	flash@0 {
++		compatible = "jedec,spi-nor";
++		reg = <0>;
++
++		spi-max-frequency = <37500000>;
++		spi-tx-bus-width = <2>;
++		spi-rx-bus-width = <2>;
++	};
++};
++
+ &i2c8 {
+ 	clock-frequency = <400000>;
+ 

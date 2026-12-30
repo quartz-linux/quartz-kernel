@@ -1,0 +1,21 @@
+power: supply: qcom_battmgr: give the googlebook a design voltage
+
+the battery firmware reports 0, so upower computes every energy figure
+as 0 Wh and the desktop shows 0% battery health.
+
+--- a/drivers/power/supply/qcom_battmgr.c	2026-12-30 05:23:06.357432455 +1030
++++ b/drivers/power/supply/qcom_battmgr.c	2026-12-30 05:23:06.363993580 +1030
+@@ -1312,6 +1312,13 @@
+ 		battmgr->info.design_capacity = le32_to_cpu(resp->info.design_capacity) * 1000;
+ 		battmgr->info.last_full_capacity = le32_to_cpu(resp->info.last_full_capacity) * 1000;
+ 		battmgr->info.voltage_max_design = le32_to_cpu(resp->info.design_voltage) * 1000;
++		/*
++		 * the googlebook's firmware reports no design voltage. userspace
++		 * needs one to turn the mAh figures into Wh, so use the 7.8 V
++		 * printed on the pack (GM04XL, 9080 mAh / 70.82 Wh).
++		 */
++		if (battmgr->force_mAh && !battmgr->info.voltage_max_design)
++			battmgr->info.voltage_max_design = 7800000;
+ 		battmgr->info.capacity_low = le32_to_cpu(resp->info.capacity_low) * 1000;
+ 		battmgr->info.cycle_count = le32_to_cpu(resp->info.cycle_count);
+ 		qcom_battmgr_sc8280xp_strcpy(battmgr->info.model_number, resp->info.model_number);

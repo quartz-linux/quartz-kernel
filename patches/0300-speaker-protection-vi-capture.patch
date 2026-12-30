@@ -1,0 +1,900 @@
+speaker protection: v/i sense as capture pcms, one per speaker pair
+
+the design of the x1e-speakers project (asus vivobook s15, same soc and
+amps), ported to this board's four wsa884x amps on two wsa macros. the amps
+get a second dai for their v/i sense port, the sense data comes back as a
+capture backend, and the dsp's speaker protection modules get their config
+blobs and control links from the topology. it replaces the v6 series
+backport, which doesn't work on this board.
+
+the quartz devicetree gets two v/i links: the left pair on the wsa macro
+("WSA VI Capture", WSA_CODEC_DMA_TX_0) and the right pair on the wsa2 macro
+("WSA2 VI Capture", WSA_CODEC_DMA_TX_1). the dsp delivers the two pairs on
+different interfaces, and all four amps on one link scramble the data. the
+topology needs a device graph for each. the sense ports also need block
+packing on both soundwire buses.
+
+also in here:
+- audioreach_set_default_channel_mapping() clears the map first. without
+  that a 4 channel capture breaks every later 2 channel one on the same
+  port, which is what killed the internal mic at login.
+- a speaker_protection module parameter for snd-soc-x1e80100 that lifts the
+  volume caps on the wsa links. off by default.
+- a debug-only debugfs file (q6apm/param) for raw dsp module parameter
+  get/set. drop it once speaker protection is proven.
+
+the wsa macro v/i sense init bits from qualcomm's downstream driver that
+earlier versions of this patch carried are gone: a test build without them
+behaved the same, and the reference laptop runs without them.
+
+generated from work/linux-next with git diff against the board tag, minus
+what 0102, 0103 and 0310 cover. experimental.
+
+diff --git a/arch/arm64/boot/dts/qcom/x1e80100-google-quartz.dts b/arch/arm64/boot/dts/qcom/x1e80100-google-quartz.dts
+index dcb660b83..2560ce9e4 100644
+--- a/arch/arm64/boot/dts/qcom/x1e80100-google-quartz.dts
++++ b/arch/arm64/boot/dts/qcom/x1e80100-google-quartz.dts
+@@ -483,9 +483,9 @@ cpu {
+ 			};
+ 
+ 			codec {
+-				sound-dai = <&left_woofer>, <&left_tweeter>,
++				sound-dai = <&left_woofer 0>, <&left_tweeter 0>,
+ 					    <&swr0 0>, <&lpass_wsamacro 0>,
+-					    <&right_woofer>, <&right_tweeter>,
++					    <&right_woofer 0>, <&right_tweeter 0>,
+ 					    <&swr3 0>, <&lpass_wsa2macro 0>;
+ 			};
+ 
+@@ -494,6 +494,57 @@ platform {
+ 			};
+ 		};
+ 
++		/*
++		 * speaker v/i sense feedback for the dsp's speaker protection.
++		 * each amp's second dai is its v/i sense port, which lands on
++		 * master port 10 (woofers) or 11 (tweeters) of its bus. dai 9
++		 * of a wsa soundwire master is its first capture dai, dai 2 of
++		 * a wsa macro is AIF_VI. test variant: only the left pair on
++		 * swr0 and the wsa macro, the same shape as the vivobook's
++		 * link, a 32 bit word per speaker in channels 0/1.
++		 */
++		wsa-vi-dai-link {
++			link-name = "WSA VI Capture";
++
++			cpu {
++				sound-dai = <&q6apmbedai WSA_CODEC_DMA_TX_0>;
++			};
++
++			codec {
++				sound-dai = <&left_woofer 1>, <&left_tweeter 1>,
++					    <&swr0 9>, <&lpass_wsamacro 2>;
++			};
++
++			platform {
++				sound-dai = <&q6apm>;
++			};
++		};
++
++		/*
++		 * the right pair's v/i sense, on swr3 and the wsa2 macro. it
++		 * needs its own link: the dsp delivers it on a different
++		 * interface (wsa2 codec dma) than the left pair's, and all
++		 * four amps on one link scramble the data. WSA_CODEC_DMA_TX_1
++		 * is only a second backend id here, the interface the dsp
++		 * opens is set in the topology.
++		 */
++		wsa2-vi-dai-link {
++			link-name = "WSA2 VI Capture";
++
++			cpu {
++				sound-dai = <&q6apmbedai WSA_CODEC_DMA_TX_1>;
++			};
++
++			codec {
++				sound-dai = <&right_woofer 1>, <&right_tweeter 1>,
++					    <&swr3 9>, <&lpass_wsa2macro 2>;
++			};
++
++			platform {
++				sound-dai = <&q6apm>;
++			};
++		};
++
+ 		va-dai-link {
+ 			link-name = "VA Capture";
+ 
+@@ -1562,12 +1613,21 @@ &swr0 {
+ 
+ 	status = "okay";
+ 
++	/*
++	 * the amps' v/i sense port only does per-port block packing, so the
++	 * two master ports it lands on (10 and 11) can't use the per-channel
++	 * packing the soc dtsi gives them: with both channels on, the dsp gets
++	 * garbage
++	 */
++	qcom,ports-block-pack-mode = /bits/ 8 <0x00 0x01 0x01 0x00 0x01 0x01 0x00
++					       0x00 0x00 0x00 0x00 0x00 0x00>;
++
+ 	/* WSA884x, stock name "SpkrLeft" */
+ 	left_woofer: speaker@0,0 {
+ 		compatible = "sdw20217020400";
+ 		reg = <0 0>;
+ 		reset-gpios = <&tlmm 204 GPIO_ACTIVE_LOW>;
+-		#sound-dai-cells = <0>;
++		#sound-dai-cells = <1>;
+ 		sound-name-prefix = "WooferLeft";
+ 		vdd-1p8-supply = <&vreg_l15b_1p8>;
+ 		vdd-io-supply = <&vreg_l12b_1p2>;
+@@ -1579,7 +1639,7 @@ left_tweeter: speaker@0,1 {
+ 		compatible = "sdw20217020400";
+ 		reg = <0 1>;
+ 		reset-gpios = <&tlmm 204 GPIO_ACTIVE_LOW>;
+-		#sound-dai-cells = <0>;
++		#sound-dai-cells = <1>;
+ 		sound-name-prefix = "TweeterLeft";
+ 		vdd-1p8-supply = <&vreg_l15b_1p8>;
+ 		vdd-io-supply = <&vreg_l12b_1p2>;
+@@ -1615,12 +1675,21 @@ &swr3 {
+ 
+ 	status = "okay";
+ 
++	/*
++	 * the amps' v/i sense port only does per-port block packing, so the
++	 * two master ports it lands on (10 and 11) can't use the per-channel
++	 * packing the soc dtsi gives them: with both channels on, the dsp gets
++	 * garbage
++	 */
++	qcom,ports-block-pack-mode = /bits/ 8 <0x00 0x01 0x01 0x00 0x01 0x01 0x00
++					       0x00 0x00 0x00 0x00 0x00 0x00>;
++
+ 	/* WSA884x, stock name "Spkr2Left" */
+ 	right_woofer: speaker@0,0 {
+ 		compatible = "sdw20217020400";
+ 		reg = <0 0>;
+ 		reset-gpios = <&tlmm 205 GPIO_ACTIVE_LOW>;
+-		#sound-dai-cells = <0>;
++		#sound-dai-cells = <1>;
+ 		sound-name-prefix = "WooferRight";
+ 		vdd-1p8-supply = <&vreg_l15b_1p8>;
+ 		vdd-io-supply = <&vreg_l12b_1p2>;
+@@ -1632,7 +1701,7 @@ right_tweeter: speaker@0,1 {
+ 		compatible = "sdw20217020400";
+ 		reg = <0 1>;
+ 		reset-gpios = <&tlmm 205 GPIO_ACTIVE_LOW>;
+-		#sound-dai-cells = <0>;
++		#sound-dai-cells = <1>;
+ 		sound-name-prefix = "TweeterRight";
+ 		vdd-1p8-supply = <&vreg_l15b_1p8>;
+ 		vdd-io-supply = <&vreg_l12b_1p2>;
+diff --git a/include/uapi/sound/snd_ar_tokens.h b/include/uapi/sound/snd_ar_tokens.h
+index cf8ab6b85..7bc95c4b8 100644
+--- a/include/uapi/sound/snd_ar_tokens.h
++++ b/include/uapi/sound/snd_ar_tokens.h
+@@ -309,6 +309,11 @@ enum ar_event_types {
+ #define AR_TKN_U16_MODULE_BIT_CLK_TYPE		274
+ #define AR_TKN_U8_MODULE_INV_INT_BIT_CLK	275
+ #define AR_TKN_U8_MODULE_INV_EXT_BIT_CLK	276
++/* Control link from this module's control port to a peer module (may be in another graph) */
++#define AR_TKN_U32_MODULE_CTRL_PORT_ID		277
++#define AR_TKN_U32_MODULE_CTRL_PEER_IID		278
++#define AR_TKN_U32_MODULE_CTRL_PEER_PORT_ID	279
++#define AR_TKN_U32_MODULE_CTRL_INTENT_ID	280
+ 
+ #define AR_AUDIO_IF_SYNC_SRC_EXTERNAL		0
+ #define AR_AUDIO_IF_SYNC_SRC_INTERNAL		1
+diff --git a/sound/soc/codecs/wsa884x.c b/sound/soc/codecs/wsa884x.c
+index acf32af5a..14f4fbf31 100644
+--- a/sound/soc/codecs/wsa884x.c
++++ b/sound/soc/codecs/wsa884x.c
+@@ -734,6 +734,9 @@ struct wsa884x_priv {
+ 	struct sdw_stream_config sconfig;
+ 	struct sdw_stream_runtime *sruntime;
+ 	struct sdw_port_config port_config[WSA884X_MAX_SWR_PORTS];
++	/* V/I sense feedback, a separate TX (slave to master) stream */
++	struct sdw_stream_config sconfig_vi;
++	struct sdw_stream_runtime *sruntime_vi;
+ 	struct gpio_desc *sd_n;
+ 	struct reset_control *sd_reset;
+ 	bool port_prepared[WSA884X_MAX_SWR_PORTS];
+@@ -873,6 +876,22 @@ static struct sdw_dpn_prop wsa884x_sink_dpn_prop[WSA884X_MAX_SWR_PORTS] = {
+ 	}
+ };
+ 
++static struct sdw_dpn_prop wsa884x_src_dpn_prop[] = {
++	{
++		.num = WSA884X_PORT_VISENSE + 1,
++		.type = SDW_DPN_SIMPLE,
++		.min_ch = 1,
++		.max_ch = 2,
++		.simple_ch_prep_sm = true,
++		.read_only_wordlength = true,
++	},
++};
++
++/* Channels of the VISENSE port used by the VI capture DAI: BIT(0) Vsense, BIT(1) Isense */
++static unsigned int vi_ch_mask = 0x3;
++module_param(vi_ch_mask, uint, 0644);
++MODULE_PARM_DESC(vi_ch_mask, "VISENSE port channel mask for VI capture (1..3)");
++
+ static const struct sdw_port_config wsa884x_pconfig[WSA884X_MAX_SWR_PORTS] = {
+ 	[WSA884X_PORT_DAC] = {
+ 		.num = WSA884X_PORT_DAC + 1,
+@@ -1655,12 +1674,25 @@ static int wsa884x_codec_probe(struct snd_soc_component *comp)
+ 	return 0;
+ }
+ 
++/*
++ * Speaker protection setups: run the PA like the vendor driver does, with the
++ * DRE controlling the PA gain up to the full G_21_DB system gain instead of a
++ * fixed CSR gain. This bypasses "PA Volume", so only enable it together with
++ * DSP speaker protection.
++ */
++static bool pa_dre_gain;
++module_param(pa_dre_gain, bool, 0644);
++MODULE_PARM_DESC(pa_dre_gain, "Speaker mode: DRE controlled PA gain up to G_21_DB (needs speaker protection)");
++
+ static void wsa884x_spkr_post_pmu(struct snd_soc_component *component,
+ 				  struct wsa884x_priv *wsa884x)
+ {
+ 	unsigned int curr_limit, curr_ovrd_en;
+ 
+ 	wsa884x_set_gain_parameters(wsa884x);
++	if (pa_dre_gain && wsa884x->dev_mode == WSA884X_SPEAKER)
++		snd_soc_component_write(component, WSA884X_DRE_CTL_1,
++					FIELD_PREP(WSA884X_DRE_CTL_1_CSR_GAIN_MASK, G_21_DB));
+ 	if (wsa884x->dev_mode == WSA884X_RECEIVER) {
+ 		snd_soc_component_write_field(component, WSA884X_DRE_CTL_0,
+ 					      WSA884X_DRE_CTL_0_PROG_DELAY_MASK, 0x3);
+@@ -1728,6 +1760,8 @@ static int wsa884x_spkr_event(struct snd_soc_dapm_widget *w,
+ static const struct snd_soc_dapm_widget wsa884x_dapm_widgets[] = {
+ 	SND_SOC_DAPM_INPUT("IN"),
+ 	SND_SOC_DAPM_SPK("SPKR", wsa884x_spkr_event),
++	SND_SOC_DAPM_INPUT("VISENSE"),
++	SND_SOC_DAPM_AIF_OUT("VI OUT", "SPKR VI Capture", 0, SND_SOC_NOPM, 0, 0),
+ };
+ 
+ static const DECLARE_TLV_DB_SCALE(pa_gain, -900, 150, -900);
+@@ -1754,6 +1788,7 @@ static const struct snd_kcontrol_new wsa884x_snd_controls[] = {
+ 
+ static const struct snd_soc_dapm_route wsa884x_audio_map[] = {
+ 	{"SPKR", NULL, "IN"},
++	{"VI OUT", NULL, "VISENSE"},
+ };
+ 
+ static const struct snd_soc_component_driver wsa884x_component_drv = {
+@@ -1834,6 +1869,50 @@ static int wsa884x_set_stream(struct snd_soc_dai *dai,
+ 	return 0;
+ }
+ 
++static int wsa884x_vi_hw_params(struct snd_pcm_substream *substream,
++				struct snd_pcm_hw_params *params,
++				struct snd_soc_dai *dai)
++{
++	struct wsa884x_priv *wsa884x = dev_get_drvdata(dai->dev);
++	struct sdw_port_config pconfig = {
++		.num = WSA884X_PORT_VISENSE + 1,
++		.ch_mask = (vi_ch_mask & 0x3) ?: 0x3,
++	};
++
++	wsa884x->sconfig_vi.frame_rate = params_rate(params);
++	dev_dbg(dai->dev, "VI capture: rate %u ch_mask %#x\n",
++		params_rate(params), pconfig.ch_mask);
++
++	return sdw_stream_add_slave(wsa884x->slave, &wsa884x->sconfig_vi,
++				    &pconfig, 1, wsa884x->sruntime_vi);
++}
++
++static int wsa884x_vi_hw_free(struct snd_pcm_substream *substream,
++			      struct snd_soc_dai *dai)
++{
++	struct wsa884x_priv *wsa884x = dev_get_drvdata(dai->dev);
++
++	sdw_stream_remove_slave(wsa884x->slave, wsa884x->sruntime_vi);
++
++	return 0;
++}
++
++static int wsa884x_vi_set_stream(struct snd_soc_dai *dai,
++				 void *stream, int direction)
++{
++	struct wsa884x_priv *wsa884x = dev_get_drvdata(dai->dev);
++
++	wsa884x->sruntime_vi = stream;
++
++	return 0;
++}
++
++static const struct snd_soc_dai_ops wsa884x_vi_dai_ops = {
++	.hw_params = wsa884x_vi_hw_params,
++	.hw_free = wsa884x_vi_hw_free,
++	.set_stream = wsa884x_vi_set_stream,
++};
++
+ static const struct snd_soc_dai_ops wsa884x_dai_ops = {
+ 	.hw_params = wsa884x_hw_params,
+ 	.hw_free = wsa884x_hw_free,
+@@ -1856,6 +1935,19 @@ static struct snd_soc_dai_driver wsa884x_dais[] = {
+ 		},
+ 		.ops = &wsa884x_dai_ops,
+ 	},
++	{
++		.name = "SPKR VI",
++		.capture = {
++			.stream_name = "SPKR VI Capture",
++			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_48000,
++			.formats = WSA884X_FORMATS,
++			.rate_min = 8000,
++			.rate_max = 48000,
++			.channels_min = 1,
++			.channels_max = 4,
++		},
++		.ops = &wsa884x_vi_dai_ops,
++	},
+ };
+ 
+ static int wsa884x_get_temp(struct wsa884x_priv *wsa884x, long *temp)
+@@ -2082,6 +2174,10 @@ static int wsa884x_probe(struct sdw_slave *pdev,
+ 	wsa884x->sconfig.bps = 1;
+ 	wsa884x->sconfig.direction = SDW_DATA_DIR_RX;
+ 	wsa884x->sconfig.type = SDW_STREAM_PDM;
++	wsa884x->sconfig_vi.ch_count = 1;
++	wsa884x->sconfig_vi.bps = 1;
++	wsa884x->sconfig_vi.direction = SDW_DATA_DIR_TX;
++	wsa884x->sconfig_vi.type = SDW_STREAM_PDM;
+ 
+ 	/*
+ 	 * Port map index starts with 0, however the data port for this codec
+@@ -2094,6 +2190,8 @@ static int wsa884x_probe(struct sdw_slave *pdev,
+ 	pdev->prop.sink_ports = GENMASK(WSA884X_MAX_SWR_PORTS - 1, 0);
+ 	pdev->prop.simple_clk_stop_capable = true;
+ 	pdev->prop.sink_dpn_prop = wsa884x_sink_dpn_prop;
++	pdev->prop.source_ports = BIT(WSA884X_PORT_VISENSE + 1);
++	pdev->prop.src_dpn_prop = wsa884x_src_dpn_prop;
+ 	pdev->prop.scp_int1_mask = SDW_SCP_INT1_BUS_CLASH | SDW_SCP_INT1_PARITY;
+ 
+ 	wsa884x_reset_deassert(wsa884x);
+diff --git a/sound/soc/qcom/qdsp6/audioreach.c b/sound/soc/qcom/qdsp6/audioreach.c
+index c498e6aa0..6ec60c30b 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.c
++++ b/sound/soc/qcom/qdsp6/audioreach.c
+@@ -308,6 +308,14 @@ EXPORT_SYMBOL_GPL(audioreach_alloc_apm_cmd_pkt);
+ 
+ void audioreach_set_default_channel_mapping(u8 *ch_map, int num_channels)
+ {
++	/*
++	 * the map lives in per-port config that's reused between streams, and
++	 * the codec dma channel mask is built from every non-zero entry. left
++	 * alone, a 4 channel capture makes every later 2 channel one ask for
++	 * 4 active channels, which the dsp refuses to start.
++	 */
++	memset(ch_map, 0, AR_PCM_MAX_NUM_CHANNEL);
++
+ 	if (num_channels == 1) {
+ 		ch_map[0] =  PCM_CHANNEL_FL;
+ 	} else if (num_channels == 2) {
+@@ -482,7 +490,9 @@ static void audioreach_populate_graph(struct q6apm *apm,
+ void *audioreach_alloc_graph_pkt(struct q6apm *apm,
+ 				 const struct audioreach_graph_info *info)
+ {
+-	int payload_size, sg_sz, cont_sz, ml_sz, mp_sz, mc_sz;
++	int payload_size, sg_sz, cont_sz, ml_sz, mp_sz, mc_sz, cl_sz = 0;
++	struct apm_mod_ctrl_link_list_params *clist;
++	int num_ctrl_links = 0;
+ 	struct apm_module_param_data  *param_data;
+ 	struct apm_container_params *cont_params;
+ 	struct audioreach_container *container;
+@@ -519,6 +529,8 @@ void *audioreach_alloc_graph_pkt(struct q6apm *apm,
+ 
+ 			list_for_each_entry(module, &container->modules_list, node) {
+ 				num_connections += module->num_connections;
++				if (module->ctrl_peer_iid)
++					num_ctrl_links++;
+ 			}
+ 		}
+ 	}
+@@ -532,7 +544,10 @@ void *audioreach_alloc_graph_pkt(struct q6apm *apm,
+ 	mp_sz = APM_MOD_PROP_PSIZE(mprop, num_modules);
+ 	mc_sz =	APM_MOD_CONN_PSIZE(mcon, num_connections);
+ 
+-	payload_size = sg_sz + cont_sz + ml_sz + mp_sz + mc_sz;
++	if (num_ctrl_links)
++		cl_sz = ALIGN(struct_size(clist, links, num_ctrl_links), 8);
++
++	payload_size = sg_sz + cont_sz + ml_sz + mp_sz + mc_sz + cl_sz;
+ 	pkt = audioreach_alloc_apm_cmd_pkt(payload_size, APM_CMD_GRAPH_OPEN, 0);
+ 	if (IS_ERR(pkt))
+ 		return pkt;
+@@ -584,6 +599,42 @@ void *audioreach_alloc_graph_pkt(struct q6apm *apm,
+ 	params.mod_conn_list_data->num_connections = num_connections;
+ 	p += mc_sz;
+ 
++	/* Module control links */
++	if (num_ctrl_links) {
++		struct apm_module_ctrl_link_cfg *link;
++
++		clist = p;
++		param_data = &clist->param_data;
++		param_data->module_instance_id = APM_MODULE_INSTANCE_ID;
++		param_data->param_id = APM_PARAM_ID_MODULE_CTRL_LINK_CFG;
++		param_data->param_size = cl_sz - APM_MODULE_PARAM_DATA_SIZE;
++		clist->num_ctrl_links = num_ctrl_links;
++		link = clist->links;
++
++		list_for_each_entry(sgs, sg_list, node) {
++			list_for_each_entry(container, &sgs->container_list, node) {
++				list_for_each_entry(module, &container->modules_list, node) {
++					if (!module->ctrl_peer_iid)
++						continue;
++					link->peer_1_mod_iid = module->instance_id;
++					link->peer_1_mod_ctrl_port_id = module->ctrl_port_id;
++					link->peer_2_mod_iid = module->ctrl_peer_iid;
++					link->peer_2_mod_ctrl_port_id = module->ctrl_peer_port_id;
++					link->num_props = 2;
++					link->intent_prop_id = APM_MODULE_PROP_ID_CTRL_LINK_INTENTS;
++					link->intent_prop_size = 8;
++					link->num_intents = 1;
++					link->intent_id = module->ctrl_intent_id;
++					link->prop2_id = APM_MODULE_PROP_ID_CTRL_LINK_0x0800136F;
++					link->prop2_size = 4;
++					link->prop2_value = 1;
++					link++;
++				}
++			}
++		}
++		p += cl_sz;
++	}
++
+ 	audioreach_populate_graph(apm, info, &params, sg_list, num_sub_graphs);
+ 
+ 	return pkt;
+@@ -837,18 +888,51 @@ static int audioreach_set_module_config(struct q6apm_graph *graph,
+ 					const struct audioreach_module *module,
+ 					const struct audioreach_module_config *cfg)
+ {
++	/*
++	 * size counts the bytes of data[] only, not the 16 byte header in
++	 * front of it. that's how audioreach_get_module_priv_data() reads and
++	 * bound checks the blob, so the topology has to be built the same way.
++	 */
+ 	int size = le32_to_cpu(module->data->size);
+-	void *p;
++	const u8 *data = (const u8 *)module->data->data;
++	int off = 0, rc;
+ 
+-	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(size, APM_CMD_SET_CFG, 0);
+-	if (IS_ERR(pkt))
+-		return PTR_ERR(pkt);
++	if (size <= 0)
++		return -EINVAL;
+ 
+-	p = (void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE;
++	/*
++	 * The blob is a list of APM_CMD_SET_CFG parameters. Send them one by one:
++	 * calibration blobs (e.g. speaker protection) exceed a single GPR packet.
++	 */
++	while (off < size) {
++		const struct apm_module_param_data *param = (const void *)(data + off);
++		int psize;
+ 
+-	memcpy(p, module->data->data, size);
++		if (size - off < APM_MODULE_PARAM_DATA_SIZE)
++			return -EINVAL;
+ 
+-	return q6apm_send_cmd_sync(graph->apm, pkt, 0);
++		psize = APM_MODULE_PARAM_DATA_SIZE + ALIGN(param->param_size, 8);
++		if (psize > size - off)
++			return -EINVAL;
++
++		struct gpr_pkt *pkt __free(kfree) =
++			audioreach_alloc_apm_cmd_pkt(psize, APM_CMD_SET_CFG, 0);
++		if (IS_ERR(pkt))
++			return PTR_ERR(pkt);
++
++		memcpy((void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE, param, psize);
++
++		rc = q6apm_send_cmd_sync(graph->apm, pkt, 0);
++		if (rc) {
++			dev_err(graph->dev, "module %#x param %#x: set cfg failed (%d)\n",
++				module->instance_id, param->param_id, rc);
++			return rc;
++		}
++
++		off += psize;
++	}
++
++	return 0;
+ }
+ 
+ static int audioreach_mfc_set_media_format(struct q6apm_graph *graph,
+@@ -1400,7 +1484,8 @@ static int audioreach_speaker_protection_vi(struct q6apm_graph *graph,
+ 	struct gpr_pkt *pkt;
+ 	void *p;
+ 
+-	if (num_channels > 2) {
++	/* one feedback channel per speaker, the module takes up to four speakers */
++	if (num_channels > 4) {
+ 		dev_err(graph->dev, "Error: Invalid channels (%d)!\n", num_channels);
+ 		return -EINVAL;
+ 	}
+@@ -1442,12 +1527,18 @@ static int audioreach_speaker_protection_vi(struct q6apm_graph *graph,
+ 		if (!mcfg->channel_map[i])
+ 			continue;
+ 		/*
+-		 * Map speakers into Vsense and then Isense of each channel.
+-		 * E.g. for PCM_CHANNEL_FL and PCM_CHANNEL_FR to:
+-		 * [1, 2, 3, 4]
++		 * Each 32-bit feedback sample carries Isense in the low and Vsense
++		 * in the high 16 bits (WSA codec DMA V/I feedback), and the module
++		 * reads the halves in memory order. Map them to Isense and then
++		 * Vsense of each speaker: [2, 1, 4, 3, ...]
++		 *
++		 * the sense channels are numbered by slot, not by the speaker
++		 * position in the port's channel map: the default 4 channel map
++		 * (FL FR LS RS) skips a position, which would give 8, 7, 10, 9
++		 * for the second pair, and the module only knows 1..8.
+ 		 */
+-		cm_cfg->cfg.channel_mapping[2 * j] = (mcfg->channel_map[i] - 1) * 2 + 1;
+-		cm_cfg->cfg.channel_mapping[2 * j + 1] = (mcfg->channel_map[i] - 1) * 2 + 2;
++		cm_cfg->cfg.channel_mapping[2 * j] = 2 * j + 2;
++		cm_cfg->cfg.channel_mapping[2 * j + 1] = 2 * j + 1;
+ 
+ 		++j;
+ 	}
+@@ -1542,6 +1633,13 @@ int audioreach_set_media_format(struct q6apm_graph *graph,
+ 		rc = 0;
+ 	}
+ 
++	/*
++	 * Module tuning from the topology (e.g. speaker protection calibration):
++	 * sent after the driver's own setup so it can override the defaults.
++	 */
++	if (!rc && module->data && module->module_id != MODULE_ID_SMECNS_V2)
++		rc = audioreach_set_module_config(graph, module, cfg);
++
+ 	return rc;
+ }
+ EXPORT_SYMBOL_GPL(audioreach_set_media_format);
+diff --git a/sound/soc/qcom/qdsp6/audioreach.h b/sound/soc/qcom/qdsp6/audioreach.h
+index 35541b2d8..44a97aa73 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.h
++++ b/sound/soc/qcom/qdsp6/audioreach.h
+@@ -160,6 +160,11 @@ struct apm_module_prop_cfg {
+ 
+ #define APM_PARAM_ID_MODULE_CONN		0x08001004
+ 
++#define APM_PARAM_ID_MODULE_CTRL_LINK_CFG	0x08001061
++#define APM_MODULE_PROP_ID_CTRL_LINK_INTENTS	0x08001062
++#define APM_MODULE_PROP_ID_CTRL_LINK_0x0800136F	0x0800136f
++
++
+ struct apm_param_id_module_conn {
+ 	uint32_t num_connections;
+ } __packed;
+@@ -428,6 +433,30 @@ struct apm_module_param_data  {
+ 
+ #define APM_MODULE_PARAM_DATA_SIZE	sizeof(struct apm_module_param_data)
+ 
++/* One control link with an intent list (1 intent) and the second property seen in the
++ * vendor (GSL) graphs, which is always 1.
++ */
++struct apm_module_ctrl_link_cfg {
++	uint32_t peer_1_mod_iid;
++	uint32_t peer_1_mod_ctrl_port_id;
++	uint32_t peer_2_mod_iid;
++	uint32_t peer_2_mod_ctrl_port_id;
++	uint32_t num_props;
++	uint32_t intent_prop_id;
++	uint32_t intent_prop_size;
++	uint32_t num_intents;
++	uint32_t intent_id;
++	uint32_t prop2_id;
++	uint32_t prop2_size;
++	uint32_t prop2_value;
++} __packed;
++
++struct apm_mod_ctrl_link_list_params {
++	struct apm_module_param_data param_data;
++	uint32_t num_ctrl_links;
++	struct apm_module_ctrl_link_cfg links[];
++} __packed;
++
+ struct apm_module_param_shared_data  {
+ 	uint32_t param_id;
+ 	uint32_t param_size;
+@@ -970,6 +999,12 @@ struct audioreach_module {
+ 	/* GAIN/Vol Control Module */
+ 	uint16_t gain;
+ 
++	/* Control link (intent based, e.g. speaker protection VI -> RX) */
++	uint32_t ctrl_port_id;
++	uint32_t ctrl_peer_iid;
++	uint32_t ctrl_peer_port_id;
++	uint32_t ctrl_intent_id;
++
+ 	/* Logging */
+ 	uint32_t log_code;
+ 	uint32_t log_tap_point_id;
+diff --git a/sound/soc/qcom/qdsp6/q6apm-dai.c b/sound/soc/qcom/qdsp6/q6apm-dai.c
+index f7c41f611..093d2ec96 100644
+--- a/sound/soc/qcom/qdsp6/q6apm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6apm-dai.c
+@@ -93,7 +93,8 @@ static const struct snd_pcm_hardware q6apm_dai_hardware_capture = {
+ 				 SNDRV_PCM_INFO_PAUSE | SNDRV_PCM_INFO_RESUME |
+ 				 SNDRV_PCM_INFO_NO_REWINDS | SNDRV_PCM_INFO_SYNC_APPLPTR |
+ 				 SNDRV_PCM_INFO_BATCH),
+-	.formats =              (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE),
++	.formats =              (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE |
++				 SNDRV_PCM_FMTBIT_S32_LE),
+ 	.rates =                SNDRV_PCM_RATE_8000_48000,
+ 	.rate_min =             8000,
+ 	.rate_max =             48000,
+@@ -526,6 +527,9 @@ static int q6apm_dai_hw_params(struct snd_soc_component *component,
+ 	case SNDRV_PCM_FORMAT_S24_LE:
+ 		prtd->bits_per_sample = 24;
+ 		break;
++	case SNDRV_PCM_FORMAT_S32_LE:
++		prtd->bits_per_sample = 32;
++		break;
+ 	default:
+ 		return -EINVAL;
+ 	}
+diff --git a/sound/soc/qcom/qdsp6/q6apm.c b/sound/soc/qcom/qdsp6/q6apm.c
+index dea1dc2a7..3c9cc0f95 100644
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -2,6 +2,7 @@
+ // Copyright (c) 2020, Linaro Limited
+ 
+ #include <dt-bindings/soc/qcom,gpr.h>
++#include <linux/debugfs.h>
+ #include <linux/delay.h>
+ #include <linux/jiffies.h>
+ #include <linux/kernel.h>
+@@ -874,6 +875,100 @@ static const struct snd_soc_component_driver q6apm_audio_component = {
+ 	.remove_order   = SND_SOC_COMP_ORDER_LAST,
+ };
+ 
++/*
++ * Debug: raw module parameter access.
++ *   echo "get <iid> <param_id> <size>" > param   then cat param
++ *   echo "set <iid> <param_id> <u32> [<u32>...]" > param
++ * Values are parsed with base 0 (0x.. hex allowed). Response dump is in 32-bit words.
++ */
++static ssize_t q6apm_dbg_param_write(struct file *file, const char __user *ubuf,
++				     size_t count, loff_t *ppos)
++{
++	struct q6apm *apm = file->private_data;
++	char *buf, *p, *tok;
++	u32 v[260];
++	int n = 0, rc, size;
++	bool set;
++
++	buf = memdup_user_nul(ubuf, min_t(size_t, count, 4095));
++	if (IS_ERR(buf))
++		return PTR_ERR(buf);
++
++	p = strim(buf);
++	tok = strsep(&p, " ");
++	set = tok && !strcmp(tok, "set");
++	if (!tok || (!set && strcmp(tok, "get"))) {
++		kfree(buf);
++		return -EINVAL;
++	}
++	while ((tok = strsep(&p, " ")) && n < ARRAY_SIZE(v)) {
++		if (!*tok)
++			continue;
++		if (kstrtou32(tok, 0, &v[n++])) {
++			kfree(buf);
++			return -EINVAL;
++		}
++	}
++	kfree(buf);
++	if (n < 3)
++		return -EINVAL;
++
++	size = set ? (n - 2) * 4 : v[2];
++	if (size <= 0 || size > sizeof(apm->dbg_rsp) - 64)
++		return -EINVAL;
++
++	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(
++		APM_MODULE_PARAM_DATA_SIZE + ALIGN(size, 8),
++		set ? APM_CMD_SET_CFG : APM_CMD_GET_CFG, 0);
++	if (IS_ERR(pkt))
++		return PTR_ERR(pkt);
++
++	{
++		struct apm_module_param_data *pd = (void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE;
++
++		pd->module_instance_id = v[0];
++		pd->param_id = v[1];
++		pd->param_size = size;
++		pd->error_code = 0;
++		if (set)
++			memcpy(pd + 1, &v[2], size);
++	}
++
++	apm->dbg_rsp_len = 0;
++	rc = q6apm_send_cmd_sync(apm, pkt, set ? 0 : APM_CMD_RSP_GET_CFG);
++	if (rc)
++		return rc;
++
++	return count;
++}
++
++static ssize_t q6apm_dbg_param_read(struct file *file, char __user *ubuf,
++				    size_t count, loff_t *ppos)
++{
++	struct q6apm *apm = file->private_data;
++	size_t i, len = 0, sz = 16 * 1024;
++	ssize_t ret;
++	char *out;
++
++	out = kzalloc(sz, GFP_KERNEL);
++	if (!out)
++		return -ENOMEM;
++	for (i = 0; i + 4 <= apm->dbg_rsp_len; i += 4)
++		len += scnprintf(out + len, sz - len, "%08x%c",
++				 *(u32 *)(apm->dbg_rsp + i), (i / 4) % 8 == 7 ? '\n' : ' ');
++	len += scnprintf(out + len, sz - len, "\n");
++	ret = simple_read_from_buffer(ubuf, count, ppos, out, len);
++	kfree(out);
++	return ret;
++}
++
++static const struct file_operations q6apm_dbg_param_fops = {
++	.open = simple_open,
++	.read = q6apm_dbg_param_read,
++	.write = q6apm_dbg_param_write,
++	.llseek = default_llseek,
++};
++
+ static int apm_probe(gpr_device_t *gdev)
+ {
+ 	struct device *dev = &gdev->dev;
+@@ -902,6 +997,9 @@ static int apm_probe(gpr_device_t *gdev)
+ 
+ 	q6apm_get_apm_state(apm);
+ 
++	apm->debugfs = debugfs_create_dir("q6apm", NULL);
++	debugfs_create_file("param", 0600, apm->debugfs, apm, &q6apm_dbg_param_fops);
++
+ 	ret = snd_soc_register_component(dev, &q6apm_audio_component, NULL, 0);
+ 	if (ret < 0) {
+ 		dev_err(dev, "failed to register q6apm: %d\n", ret);
+@@ -917,6 +1015,9 @@ static int apm_probe(gpr_device_t *gdev)
+ 
+ static void apm_remove(gpr_device_t *gdev)
+ {
++	struct q6apm *apm = dev_get_drvdata(&gdev->dev);
++
++	debugfs_remove_recursive(apm->debugfs);
+ 	g_apm = NULL;
+ 	of_platform_depopulate(&gdev->dev);
+ 	snd_soc_unregister_component(&gdev->dev);
+@@ -965,6 +1066,7 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
+ 		case APM_CMD_GRAPH_FLUSH:
+ 		case APM_CMD_GRAPH_STOP:
+ 		case APM_CMD_SET_CFG:
++		case APM_CMD_GET_CFG:
+ 			apm->result.opcode = result->opcode;
+ 			apm->result.status = result->status;
+ 			if (result->status)
+@@ -996,6 +1098,14 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
+ 			break;
+ 		}
+ 		break;
++	case APM_CMD_RSP_GET_CFG:
++		/* in-band response: status, then the param data */
++		apm->dbg_rsp_len = min_t(size_t, data->payload_size, sizeof(apm->dbg_rsp));
++		memcpy(apm->dbg_rsp, data->payload, apm->dbg_rsp_len);
++		apm->result.opcode = hdr->opcode;
++		apm->result.status = result->opcode;	/* first word: status */
++		wake_up(&apm->wait);
++		break;
+ 	case APM_CMD_RSP_SHARED_MEM_MAP_REGIONS:
+ 		apm->result.opcode = hdr->opcode;
+ 		apm->result.status = 0;
+diff --git a/sound/soc/qcom/qdsp6/q6apm.h b/sound/soc/qcom/qdsp6/q6apm.h
+index 5cb51ca49..d125491ea 100644
+--- a/sound/soc/qcom/qdsp6/q6apm.h
++++ b/sound/soc/qcom/qdsp6/q6apm.h
+@@ -68,6 +68,11 @@ struct q6apm {
+ 	struct idr sub_graphs_idr;
+ 	struct idr containers_idr;
+ 	struct idr modules_idr;
++
++	/* debugfs raw module param access (get/set cfg) */
++	struct dentry *debugfs;
++	u8 dbg_rsp[4096];
++	size_t dbg_rsp_len;
+ };
+ 
+ struct audio_buffer {
+diff --git a/sound/soc/qcom/qdsp6/topology.c b/sound/soc/qcom/qdsp6/topology.c
+index aa2ab2b05..c91d870dc 100644
+--- a/sound/soc/qcom/qdsp6/topology.c
++++ b/sound/soc/qcom/qdsp6/topology.c
+@@ -460,6 +460,7 @@ static struct audioreach_module *audioreach_parse_common_tokens(struct q6apm *ap
+ 	uint32_t dst_mod_inst_id[AR_MAX_MOD_LINKS] = { 0, };
+ 	uint32_t dst_mod_ip_port_id[AR_MAX_MOD_LINKS] = { 0, };
+ 	uint32_t src_mod_inst_id = 0;
++	uint32_t ctrl_port_id = 0, ctrl_peer_iid = 0, ctrl_peer_port_id = 0, ctrl_intent_id = 0;
+ 
+ 	int module_id = 0, instance_id = 0, tkn_count = 0;
+ 	const struct snd_soc_tplg_vendor_value_elem *mod_elem;
+@@ -573,6 +574,18 @@ static struct audioreach_module *audioreach_parse_common_tokens(struct q6apm *ap
+ 		case AR_TKN_U32_MODULE_DST_IN_PORT_ID7:
+ 			dst_mod_ip_port_id[7] = le32_to_cpu(mod_elem->value);
+ 			break;
++		case AR_TKN_U32_MODULE_CTRL_PORT_ID:
++			ctrl_port_id = le32_to_cpu(mod_elem->value);
++			break;
++		case AR_TKN_U32_MODULE_CTRL_PEER_IID:
++			ctrl_peer_iid = le32_to_cpu(mod_elem->value);
++			break;
++		case AR_TKN_U32_MODULE_CTRL_PEER_PORT_ID:
++			ctrl_peer_port_id = le32_to_cpu(mod_elem->value);
++			break;
++		case AR_TKN_U32_MODULE_CTRL_INTENT_ID:
++			ctrl_intent_id = le32_to_cpu(mod_elem->value);
++			break;
+ 		default:
+ 			break;
+ 
+@@ -588,6 +601,10 @@ static struct audioreach_module *audioreach_parse_common_tokens(struct q6apm *ap
+ 		mod->max_ip_port = max_ip_port;
+ 		mod->max_op_port = max_op_port;
+ 		mod->src_mod_inst_id = src_mod_inst_id;
++		mod->ctrl_port_id = ctrl_port_id;
++		mod->ctrl_peer_iid = ctrl_peer_iid;
++		mod->ctrl_peer_port_id = ctrl_peer_port_id;
++		mod->ctrl_intent_id = ctrl_intent_id;
+ 		for (pn = 0; pn < mod->max_op_port; pn++) {
+ 			if (src_mod_op_port_id[pn] && dst_mod_inst_id[pn] &&
+ 			    dst_mod_ip_port_id[pn]) {
+diff --git a/sound/soc/qcom/x1e80100.c b/sound/soc/qcom/x1e80100.c
+index 213d7f451..81e4f6aa7 100644
+--- a/sound/soc/qcom/x1e80100.c
++++ b/sound/soc/qcom/x1e80100.c
+@@ -23,6 +23,11 @@ struct x1e80100_snd_data {
+ 	bool jack_setup;
+ };
+ 
++/* Set when the topology provides DSP speaker protection for the WSA speakers */
++static bool speaker_protection;
++module_param(speaker_protection, bool, 0444);
++MODULE_PARM_DESC(speaker_protection, "Speakers are protected by the DSP: do not limit WSA volumes");
++
+ static int x1e80100_snd_init(struct snd_soc_pcm_runtime *rtd)
+ {
+ 	struct x1e80100_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+@@ -34,6 +39,8 @@ static int x1e80100_snd_init(struct snd_soc_pcm_runtime *rtd)
+ 	switch (cpu_dai->id) {
+ 	case WSA_CODEC_DMA_RX_0:
+ 	case WSA_CODEC_DMA_RX_1:
++		if (speaker_protection)
++			break;
+ 		/*
+ 		 * Set limit of -3 dB on Digital Volume and 0 dB on PA Volume
+ 		 * to reduce the risk of speaker damage until we have active
+@@ -94,6 +101,18 @@ static int x1e80100_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+ 	struct snd_interval *channels = hw_param_interval(params,
+ 							  SNDRV_PCM_HW_PARAM_CHANNELS);
+ 
++	switch (cpu_dai->id) {
++	case WSA_CODEC_DMA_TX_0:
++		/*
++		 * speaker v/i feedback: keep the rate and channel count of the
++		 * front end, so the topology alone decides what rate the
++		 * feedback runs at
++		 */
++		return 0;
++	default:
++		break;
++	}
++
+ 	rate->min = rate->max = 48000;
+ 	switch (cpu_dai->id) {
+ 	case TX_CODEC_DMA_TX_0:

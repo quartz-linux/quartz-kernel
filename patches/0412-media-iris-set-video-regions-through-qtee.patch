@@ -1,0 +1,164 @@
+diff --git a/drivers/media/platform/qcom/iris/iris_firmware.c b/drivers/media/platform/qcom/iris/iris_firmware.c
+index 7d1b87e0d..ba066b5b8 100644
+--- a/drivers/media/platform/qcom/iris/iris_firmware.c
++++ b/drivers/media/platform/qcom/iris/iris_firmware.c
+@@ -6,6 +6,7 @@
+ #include <linux/firmware.h>
+ #include <linux/firmware/qcom/qcom_pas.h>
+ #include <linux/firmware/qcom/qcom_scm.h>
++#include <linux/firmware/qcom/qcomtee_video.h>
+ #include <linux/iommu.h>
+ #include <linux/of_address.h>
+ #include <linux/of_device.h>
+@@ -180,10 +181,21 @@ int iris_fw_load(struct iris_core *core)
+ 
+ 	for (i = 0; i < core->iris_platform_data->tz_cp_config_data_size; i++) {
+ 		cp_config = &core->iris_platform_data->tz_cp_config_data[i];
+-		ret = qcom_scm_mem_protect_video_var(cp_config->cp_start,
+-						     cp_config->cp_size,
+-						     cp_config->cp_nonpixel_start,
+-						     cp_config->cp_nonpixel_size);
++		/*
++		 * without qualcomm's hypervisor (linux at el2) trustzone
++		 * refuses the scm call and wants this through its object
++		 * interface, like the board's stock driver does it
++		 */
++		if (core->fw_dev)
++			ret = qcomtee_mem_protect_video_var(cp_config->cp_start,
++							    cp_config->cp_size,
++							    cp_config->cp_nonpixel_start,
++							    cp_config->cp_nonpixel_size);
++		else
++			ret = qcom_scm_mem_protect_video_var(cp_config->cp_start,
++							     cp_config->cp_size,
++							     cp_config->cp_nonpixel_start,
++							     cp_config->cp_nonpixel_size);
+ 		if (ret) {
+ 			dev_err(core->dev, "qcom_scm_mem_protect_video_var failed: %d\n", ret);
+ 			qcom_pas_shutdown(IRIS_PAS_ID);
+diff --git a/drivers/tee/qcomtee/call.c b/drivers/tee/qcomtee/call.c
+index 4a597eeaf..30aa62f0d 100644
+--- a/drivers/tee/qcomtee/call.c
++++ b/drivers/tee/qcomtee/call.c
+@@ -10,6 +10,8 @@
+ #include <linux/platform_device.h>
+ #include <linux/xarray.h>
+ 
++#include <linux/firmware/qcom/qcomtee_video.h>
++
+ #include "qcomtee.h"
+ 
+ static int find_qtee_object(struct qcomtee_object **object, unsigned long id,
+@@ -680,6 +682,69 @@ static void qcomtee_get_qtee_feature_list(struct tee_context *ctx, u32 id,
+ 	qcomtee_object_put(client_env);
+ }
+ 
++/* the one instance, for kernel users of qtee services */
++static struct qcomtee *qcomtee_instance;
++
++/* the video variable service: op 0 takes the four region values as one buffer */
++#define QCOMTEE_VIDEO_VAR_UID		474
++#define QCOMTEE_VIDEO_VAR_OP_SET	0
++
++/**
++ * qcomtee_mem_protect_video_var() - Give QTEE the video core's memory regions.
++ * @cp_start: start of the content protection region.
++ * @cp_size: size of the content protection region.
++ * @cp_nonpixel_start: start of the non-pixel part.
++ * @cp_nonpixel_size: size of the non-pixel part.
++ *
++ * Same job as qcom_scm_mem_protect_video_var(), for firmware that only takes
++ * it as an object invocation and refuses the SCM call.
++ *
++ * Return: On success, returns 0; on failure, returns < 0.
++ */
++int qcomtee_mem_protect_video_var(u32 cp_start, u32 cp_size,
++				  u32 cp_nonpixel_start, u32 cp_nonpixel_size)
++{
++	u32 vars[] = { cp_start, cp_size, cp_nonpixel_start, cp_nonpixel_size };
++	struct qcomtee_object *client_env, *service;
++	struct qcomtee_arg u[2] = { 0 };
++	int ret, result = 0;
++
++	if (!qcomtee_instance)
++		return -EPROBE_DEFER;
++
++	struct qcomtee_object_invoke_ctx *oic __free(kfree) =
++		qcomtee_object_invoke_ctx_alloc(qcomtee_instance->ctx);
++	if (!oic)
++		return -ENOMEM;
++
++	client_env = qcomtee_object_get_client_env(oic);
++	if (client_env == NULL_QCOMTEE_OBJECT)
++		return -EIO;
++
++	service = qcomtee_object_get_service(oic, client_env,
++					     QCOMTEE_VIDEO_VAR_UID);
++	if (service == NULL_QCOMTEE_OBJECT) {
++		qcomtee_object_put(client_env);
++		return -ENODEV;
++	}
++
++	u[0].b.addr = vars;
++	u[0].b.size = sizeof(vars);
++	u[0].type = QCOMTEE_ARG_TYPE_IB;
++	ret = qcomtee_object_do_invoke(oic, service, QCOMTEE_VIDEO_VAR_OP_SET,
++				       u, &result);
++	if (!ret && result) {
++		pr_err("setting video vars failed with result %d\n", result);
++		ret = -EIO;
++	}
++
++	qcomtee_object_put(service);
++	qcomtee_object_put(client_env);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcomtee_mem_protect_video_var);
++
+ static const struct tee_driver_ops qcomtee_ops = {
+ 	.get_version = qcomtee_get_version,
+ 	.open = qcomtee_open,
+@@ -748,6 +813,7 @@ static int qcomtee_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	qcomtee->ctx = ctx;
++	qcomtee_instance = qcomtee;
+ 	/* Init Object table. */
+ 	qcomtee->xa_last_id = 0;
+ 	xa_init_flags(&qcomtee->xa_local_objects, XA_FLAGS_ALLOC);
+@@ -790,6 +856,7 @@ static void qcomtee_remove(struct platform_device *pdev)
+ {
+ 	struct qcomtee *qcomtee = platform_get_drvdata(pdev);
+ 
++	qcomtee_instance = NULL;
+ 	teedev_close_context(qcomtee->ctx);
+ 	/* Wait for RELEASE operations to be processed for QTEE objects. */
+ 	tee_device_unregister(qcomtee->teedev);
+diff --git a/include/linux/firmware/qcom/qcomtee_video.h b/include/linux/firmware/qcom/qcomtee_video.h
+new file mode 100644
+index 000000000..03b837187
+--- /dev/null
++++ b/include/linux/firmware/qcom/qcomtee_video.h
+@@ -0,0 +1,21 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __QCOMTEE_VIDEO_H
++#define __QCOMTEE_VIDEO_H
++
++#include <linux/errno.h>
++#include <linux/kconfig.h>
++#include <linux/types.h>
++
++#if IS_REACHABLE(CONFIG_QCOMTEE)
++int qcomtee_mem_protect_video_var(u32 cp_start, u32 cp_size,
++				  u32 cp_nonpixel_start, u32 cp_nonpixel_size);
++#else
++static inline int qcomtee_mem_protect_video_var(u32 cp_start, u32 cp_size,
++						u32 cp_nonpixel_start,
++						u32 cp_nonpixel_size)
++{
++	return -ENODEV;
++}
++#endif
++
++#endif

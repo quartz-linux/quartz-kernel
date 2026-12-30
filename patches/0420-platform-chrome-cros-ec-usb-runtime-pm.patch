@@ -1,0 +1,98 @@
+diff --git a/drivers/platform/chrome/cros_ec_usb.c b/drivers/platform/chrome/cros_ec_usb.c
+index 61ef427b8..8a90091c9 100644
+--- a/drivers/platform/chrome/cros_ec_usb.c
++++ b/drivers/platform/chrome/cros_ec_usb.c
+@@ -52,6 +52,8 @@
+  * @event_work: work to fetch pending events
+  * @probe_done: events are only processed once the EC is registered
+  * @has_pending_event: an event was signalled before probing finished
++ * @ec_suspended: the last suspend was a system one and went through
++ *	cros_ec_suspend()
+  */
+ struct cros_ec_usb {
+ 	struct usb_device *udev;
+@@ -67,6 +69,7 @@ struct cros_ec_usb {
+ 	struct work_struct event_work;
+ 	bool probe_done;
+ 	bool has_pending_event;
++	bool ec_suspended;
+ };
+ 
+ /*
+@@ -212,6 +215,11 @@ static int cros_ec_pkt_xfer_usb(struct cros_ec_device *ec_dev,
+ 	struct cros_ec_usb *ec_usb = ec_dev->priv;
+ 	int ret;
+ 
++	/* wakes the device if it was runtime suspended */
++	ret = usb_autopm_get_interface(ec_usb->intf);
++	if (ret)
++		return ret;
++
+ 	usb_kill_urb(ec_usb->int_urb);
+ 
+ 	ret = cros_ec_usb_transfer(ec_dev, ec_msg);
+@@ -220,6 +228,8 @@ static int cros_ec_pkt_xfer_usb(struct cros_ec_device *ec_dev,
+ 	if (usb_submit_urb(ec_usb->int_urb, GFP_KERNEL))
+ 		dev_err(ec_dev->dev, "resubmitting interrupt URB failed\n");
+ 
++	usb_autopm_put_interface(ec_usb->intf);
++
+ 	return ret;
+ }
+ 
+@@ -312,6 +322,14 @@ static int cros_ec_usb_probe(struct usb_interface *intf,
+ 	ec_dev->phys_name = dev_name(dev);
+ 	usb_set_intfdata(intf, ec_dev);
+ 
++	/*
++	 * The EC signals events (a finger on the sensor) with remote wakeup,
++	 * so the device can sleep between commands. On the Googlebook it is
++	 * the only thing keeping its USB controller awake.
++	 */
++	intf->needs_remote_wakeup = 1;
++	usb_enable_autosuspend(udev);
++
+ 	ret = usb_submit_urb(ec_usb->int_urb, GFP_KERNEL);
+ 	if (ret)
+ 		goto err_free_urb;
+@@ -351,10 +369,20 @@ static int cros_ec_usb_suspend(struct usb_interface *intf, pm_message_t message)
+ 	struct cros_ec_usb *ec_usb = ec_dev->priv;
+ 	int ret;
+ 
++	/*
++	 * Runtime suspend only stops the notifications. The event work must
++	 * not be waited for here: it may be resuming this device right now.
++	 */
++	if (PMSG_IS_AUTO(message)) {
++		usb_kill_urb(ec_usb->int_urb);
++		return 0;
++	}
++
+ 	ret = cros_ec_suspend(ec_dev);
+ 	if (ret)
+ 		return ret;
+ 
++	ec_usb->ec_suspended = true;
+ 	usb_kill_urb(ec_usb->int_urb);
+ 	cancel_work_sync(&ec_usb->event_work);
+ 
+@@ -372,6 +400,11 @@ static int cros_ec_usb_resume(struct usb_interface *intf)
+ 		dev_err(&intf->dev, "resubmitting interrupt URB failed: %d\n",
+ 			ret);
+ 
++	if (!ec_usb->ec_suspended)
++		return 0;
++
++	ec_usb->ec_suspended = false;
++
+ 	return cros_ec_resume(ec_dev);
+ }
+ 
+@@ -390,6 +423,7 @@ static struct usb_driver cros_ec_usb_driver = {
+ 	.suspend	= cros_ec_usb_suspend,
+ 	.resume		= cros_ec_usb_resume,
+ 	.reset_resume	= cros_ec_usb_resume,
++	.supports_autosuspend = 1,
+ 	.id_table	= cros_ec_usb_id_table,
+ };
+ module_usb_driver(cros_ec_usb_driver);

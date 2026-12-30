@@ -1,0 +1,41 @@
+diff --git a/arch/arm64/boot/dts/qcom/x1e80100-google-quartz.dts b/arch/arm64/boot/dts/qcom/x1e80100-google-quartz.dts
+index 8168753eb..e4387abbd 100644
+--- a/arch/arm64/boot/dts/qcom/x1e80100-google-quartz.dts
++++ b/arch/arm64/boot/dts/qcom/x1e80100-google-quartz.dts
+@@ -1065,6 +1065,23 @@ retimer_ss1_con_sbu_out: endpoint {
+ 	};
+ };
+ 
++/* Google security chip (Ti50), wired as in the stock DT */
++&i2c10 {
++	clock-frequency = <400000>;
++
++	status = "okay";
++
++	tpm@50 {
++		compatible = "google,cr50";
++		reg = <0x50>;
++
++		interrupts-extended = <&tlmm 91 IRQ_TYPE_LEVEL_LOW>;
++
++		pinctrl-0 = <&tpm_int>;
++		pinctrl-names = "default";
++	};
++};
++
+ &i2c8 {
+ 	clock-frequency = <400000>;
+ 
+@@ -1741,6 +1758,12 @@ ap_ec_int_l: ap-ec-int-l-state {
+ 		bias-disable;
+ 	};
+ 
++	tpm_int: tpm-int-state {
++		pins = "gpio91";
++		function = "gpio";
++		bias-disable;
++	};
++
+ 	nvme_reg_en: nvme-reg-en-state {
+ 		pins = "gpio18";
+ 		function = "gpio";

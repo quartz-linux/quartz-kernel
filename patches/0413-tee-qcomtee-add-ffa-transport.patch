@@ -1,0 +1,359 @@
+diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
+index db23e8815..9a9c50e2b 100644
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -2458,6 +2458,83 @@ int qcom_scm_qtee_invoke_smc(phys_addr_t inbuf, size_t inbuf_size,
+ }
+ EXPORT_SYMBOL(qcom_scm_qtee_invoke_smc);
+ 
++static int qcom_scm_qtee_call_ffa(struct qcom_scm_desc *desc, u64 *result,
++				  u64 *response_type)
++{
++	struct qcom_scm_res res;
++	int ret;
++
++	ret = qcom_scm_call(__scm->dev, desc, &res);
++	if (ret)
++		return ret;
++
++	if (response_type)
++		*response_type = res.result[0];
++
++	if (result)
++		*result = res.result[1];
++
++	return 0;
++}
++
++/**
++ * qcom_scm_qtee_invoke_smc_ffa() - Invoke a QTEE object, buffers shared over FF-A.
++ * @handle: FF-A handle of the memory region that holds both buffers.
++ * @in_offset: offset of the inbound buffer in the region.
++ * @in_size: size of the inbound buffer; the outbound buffer follows it.
++ * @out_size: size of the outbound buffer.
++ * @result: Result of QTEE object invocation.
++ * @response_type: Response type returned by QTEE.
++ *
++ * Return: On success, return 0 or <0 on failure.
++ */
++int qcom_scm_qtee_invoke_smc_ffa(u64 handle, u64 in_offset, size_t in_size,
++				 size_t out_size, u64 *result,
++				 u64 *response_type)
++{
++	struct qcom_scm_desc desc = {
++		.svc = QCOM_SCM_SVC_SMCINVOKE,
++		.cmd = QCOM_SCM_SMCINVOKE_INVOKE_FFA,
++		.owner = ARM_SMCCC_OWNER_TRUSTED_OS,
++		.args[0] = handle,
++		.args[1] = in_offset,
++		.args[2] = in_size,
++		.args[3] = out_size,
++		.arginfo = QCOM_SCM_ARGS(4),
++	};
++
++	return qcom_scm_qtee_call_ffa(&desc, result, response_type);
++}
++EXPORT_SYMBOL(qcom_scm_qtee_invoke_smc_ffa);
++
++/**
++ * qcom_scm_qtee_callback_response_ffa() - Submit response for callback request.
++ * @handle: FF-A handle of the memory region that holds the outbound buffer.
++ * @out_offset: offset of the outbound buffer in the region.
++ * @out_size: size of the outbound buffer.
++ * @result: Result of QTEE object invocation.
++ * @response_type: Response type returned by QTEE.
++ *
++ * Return: On success, return 0 or <0 on failure.
++ */
++int qcom_scm_qtee_callback_response_ffa(u64 handle, u64 out_offset,
++					size_t out_size, u64 *result,
++					u64 *response_type)
++{
++	struct qcom_scm_desc desc = {
++		.svc = QCOM_SCM_SVC_SMCINVOKE,
++		.cmd = QCOM_SCM_SMCINVOKE_CB_RSP_FFA,
++		.owner = ARM_SMCCC_OWNER_TRUSTED_OS,
++		.args[0] = handle,
++		.args[1] = out_offset,
++		.args[2] = out_size,
++		.arginfo = QCOM_SCM_ARGS(3),
++	};
++
++	return qcom_scm_qtee_call_ffa(&desc, result, response_type);
++}
++EXPORT_SYMBOL(qcom_scm_qtee_callback_response_ffa);
++
+ /**
+  * qcom_scm_qtee_callback_response() - Submit response for callback request.
+  * @buf: start address of memory area used for outbound buffer.
+diff --git a/drivers/firmware/qcom/qcom_scm.h b/drivers/firmware/qcom/qcom_scm.h
+index cf90a565f..9620d9b27 100644
+--- a/drivers/firmware/qcom/qcom_scm.h
++++ b/drivers/firmware/qcom/qcom_scm.h
+@@ -164,6 +164,8 @@ int qcom_scm_shm_bridge_enable(struct device *scm_dev);
+ #define QCOM_SCM_SMCINVOKE_INVOKE_LEGACY	0x00
+ #define QCOM_SCM_SMCINVOKE_CB_RSP		0x01
+ #define QCOM_SCM_SMCINVOKE_INVOKE		0x02
++#define QCOM_SCM_SMCINVOKE_INVOKE_FFA		0x08
++#define QCOM_SCM_SMCINVOKE_CB_RSP_FFA		0x09
+ 
+ /* common error codes */
+ #define QCOM_SCM_V2_EBUSY	-12
+diff --git a/drivers/tee/qcomtee/Makefile b/drivers/tee/qcomtee/Makefile
+index 7c466c9f3..985c4b273 100644
+--- a/drivers/tee/qcomtee/Makefile
++++ b/drivers/tee/qcomtee/Makefile
+@@ -3,6 +3,7 @@ obj-$(CONFIG_QCOMTEE) += qcomtee.o
+ qcomtee-objs += async.o
+ qcomtee-objs += call.o
+ qcomtee-objs += core.o
++qcomtee-$(CONFIG_ARM_FFA_TRANSPORT) += ffa.o
+ qcomtee-objs += mem_obj.o
+ qcomtee-objs += primordial_obj.o
+ qcomtee-objs += shm.o
+diff --git a/drivers/tee/qcomtee/call.c b/drivers/tee/qcomtee/call.c
+index 30aa62f0d..6a3813a34 100644
+--- a/drivers/tee/qcomtee/call.c
++++ b/drivers/tee/qcomtee/call.c
+@@ -882,7 +882,29 @@ static struct platform_driver qcomtee_platform_driver = {
+ 	.id_table = qcomtee_ids,
+ };
+ 
+-module_platform_driver(qcomtee_platform_driver);
++static int __init qcomtee_init(void)
++{
++	int ret;
++
++	/* first, so the platform driver's version query can already use it */
++	ret = qcomtee_ffa_register();
++	if (ret)
++		return ret;
++
++	ret = platform_driver_register(&qcomtee_platform_driver);
++	if (ret)
++		qcomtee_ffa_unregister();
++
++	return ret;
++}
++module_init(qcomtee_init);
++
++static void __exit qcomtee_exit(void)
++{
++	platform_driver_unregister(&qcomtee_platform_driver);
++	qcomtee_ffa_unregister();
++}
++module_exit(qcomtee_exit);
+ 
+ MODULE_AUTHOR("Qualcomm");
+ MODULE_DESCRIPTION("QTEE driver");
+diff --git a/drivers/tee/qcomtee/core.c b/drivers/tee/qcomtee/core.c
+index 60fe3b577..ffc5040f2 100644
+--- a/drivers/tee/qcomtee/core.c
++++ b/drivers/tee/qcomtee/core.c
+@@ -690,7 +690,9 @@ qcomtee_object_invoke_ctx_invoke(struct qcomtee_object_invoke_ctx *oic,
+ 
+ 	tee_shm_get_pa(oic->out_shm, 0, &out_msg_paddr);
+ 	tee_shm_get_pa(oic->in_shm, 0, &in_msg_paddr);
+-	if (!(oic->flags & QCOMTEE_OIC_FLAG_BUSY))
++	if (qcomtee_ffa_available())
++		ret = qcomtee_ffa_invoke(oic, &res, res_type);
++	else if (!(oic->flags & QCOMTEE_OIC_FLAG_BUSY))
+ 		ret = qcom_scm_qtee_invoke_smc(in_msg_paddr, oic->in_msg.size,
+ 					       out_msg_paddr, oic->out_msg.size,
+ 					       &res, res_type);
+diff --git a/drivers/tee/qcomtee/ffa.c b/drivers/tee/qcomtee/ffa.c
+new file mode 100644
+index 000000000..e2a4d63b9
+--- /dev/null
++++ b/drivers/tee/qcomtee/ffa.c
+@@ -0,0 +1,146 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * FF-A transport for QTEE.
++ *
++ * Some firmware (seen on the HP Googlebook, X1E80100 with a FF-A based secure
++ * world) refuses the buffer addresses of QCOM_SCM_SMCINVOKE_INVOKE. There the
++ * message buffers have to sit in memory shared with the QTEE partition over
++ * FF-A, and the invocation names them as (handle, offset, size): the inbound
++ * buffer first, the outbound buffer right behind it.
++ *
++ * This keeps one shared region and copies each message through it, one
++ * invocation at a time. That is enough for the kernel's own short calls.
++ */
++
++#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
++
++#include <linux/arm_ffa.h>
++#include <linux/firmware/qcom/qcom_scm.h>
++#include <linux/gfp.h>
++#include <linux/mutex.h>
++#include <linux/scatterlist.h>
++#include <linux/sizes.h>
++#include <linux/string.h>
++#include <linux/uuid.h>
++
++#include "qcomtee.h"
++
++#define QCOMTEE_FFA_REGION_SIZE	SZ_1M
++
++static DEFINE_MUTEX(qcomtee_ffa_lock);
++static void *qcomtee_ffa_region;
++static u64 qcomtee_ffa_handle;
++
++bool qcomtee_ffa_available(void)
++{
++	return READ_ONCE(qcomtee_ffa_region);
++}
++
++int qcomtee_ffa_invoke(struct qcomtee_object_invoke_ctx *oic, u64 *res,
++		       u64 *res_type)
++{
++	size_t in_size = oic->in_msg.size, out_size = oic->out_msg.size;
++	void *in, *out;
++	int ret;
++
++	if (!PAGE_ALIGNED(in_size) || !PAGE_ALIGNED(out_size) ||
++	    in_size + out_size > QCOMTEE_FFA_REGION_SIZE)
++		return -EINVAL;
++
++	guard(mutex)(&qcomtee_ffa_lock);
++	if (!qcomtee_ffa_region)
++		return -ENODEV;
++
++	in = qcomtee_ffa_region;
++	out = in + in_size;
++	memcpy(in, oic->in_msg.addr, in_size);
++	memcpy(out, oic->out_msg.addr, out_size);
++
++	if (!(oic->flags & QCOMTEE_OIC_FLAG_BUSY))
++		ret = qcom_scm_qtee_invoke_smc_ffa(qcomtee_ffa_handle, 0,
++						   in_size, out_size, res,
++						   res_type);
++	else
++		ret = qcom_scm_qtee_callback_response_ffa(qcomtee_ffa_handle,
++							  in_size, out_size,
++							  res, res_type);
++
++	memcpy(oic->in_msg.addr, in, in_size);
++	memcpy(oic->out_msg.addr, out, out_size);
++
++	return ret;
++}
++
++static int qcomtee_ffa_probe(struct ffa_device *ffa_dev)
++{
++	struct ffa_mem_region_attributes attrs = {
++		.receiver = ffa_dev->vm_id,
++		.attrs = FFA_MEM_RW,
++	};
++	struct ffa_mem_ops_args args = {
++		.use_txbuf = true,
++		.nattrs = 1,
++		.attrs = &attrs,
++	};
++	struct scatterlist sg;
++	void *region;
++	int ret;
++
++	region = alloc_pages_exact(QCOMTEE_FFA_REGION_SIZE,
++				   GFP_KERNEL | __GFP_ZERO);
++	if (!region)
++		return -ENOMEM;
++
++	sg_init_one(&sg, region, QCOMTEE_FFA_REGION_SIZE);
++	args.sg = &sg;
++	ret = ffa_dev->ops->mem_ops->memory_share(&args);
++	if (ret) {
++		dev_err(&ffa_dev->dev, "can't share memory with QTEE: %d\n", ret);
++		free_pages_exact(region, QCOMTEE_FFA_REGION_SIZE);
++		return ret;
++	}
++
++	guard(mutex)(&qcomtee_ffa_lock);
++	qcomtee_ffa_handle = args.g_handle;
++	WRITE_ONCE(qcomtee_ffa_region, region);
++	dev_info(&ffa_dev->dev, "QTEE messages go over FF-A\n");
++
++	return 0;
++}
++
++static void qcomtee_ffa_remove(struct ffa_device *ffa_dev)
++{
++	void *region;
++
++	scoped_guard(mutex, &qcomtee_ffa_lock) {
++		region = qcomtee_ffa_region;
++		WRITE_ONCE(qcomtee_ffa_region, NULL);
++	}
++
++	/* memory QTEE still holds can't go back to the page allocator */
++	if (!ffa_dev->ops->mem_ops->memory_reclaim(qcomtee_ffa_handle, 0))
++		free_pages_exact(region, QCOMTEE_FFA_REGION_SIZE);
++}
++
++static const struct ffa_device_id qcomtee_ffa_ids[] = {
++	{ UUID_INIT(0xf2266662, 0x48cb, 0x5335,
++		    0xb3, 0xf2, 0xa1, 0x94, 0x2a, 0x56, 0x77, 0xaa) },
++	{ }
++};
++
++static struct ffa_driver qcomtee_ffa_driver = {
++	.name = "qcomtee",
++	.probe = qcomtee_ffa_probe,
++	.remove = qcomtee_ffa_remove,
++	.id_table = qcomtee_ffa_ids,
++};
++
++int qcomtee_ffa_register(void)
++{
++	return ffa_register(&qcomtee_ffa_driver);
++}
++
++void qcomtee_ffa_unregister(void)
++{
++	ffa_unregister(&qcomtee_ffa_driver);
++}
+diff --git a/drivers/tee/qcomtee/qcomtee.h b/drivers/tee/qcomtee/qcomtee.h
+index f39bf63fd..bed778bb5 100644
+--- a/drivers/tee/qcomtee/qcomtee.h
++++ b/drivers/tee/qcomtee/qcomtee.h
+@@ -39,6 +39,23 @@ struct qcomtee {
+ 	u32 qtee_version;
+ };
+ 
++#if IS_ENABLED(CONFIG_ARM_FFA_TRANSPORT)
++bool qcomtee_ffa_available(void);
++int qcomtee_ffa_invoke(struct qcomtee_object_invoke_ctx *oic, u64 *res,
++		       u64 *res_type);
++int qcomtee_ffa_register(void);
++void qcomtee_ffa_unregister(void);
++#else
++static inline bool qcomtee_ffa_available(void) { return false; }
++static inline int qcomtee_ffa_invoke(struct qcomtee_object_invoke_ctx *oic,
++				     u64 *res, u64 *res_type)
++{
++	return -ENODEV;
++}
++static inline int qcomtee_ffa_register(void) { return 0; }
++static inline void qcomtee_ffa_unregister(void) { }
++#endif
++
+ void qcomtee_fetch_async_reqs(struct qcomtee_object_invoke_ctx *oic);
+ struct qcomtee_object *qcomtee_idx_erase(struct qcomtee_object_invoke_ctx *oic,
+ 					 u32 idx);
+diff --git a/include/linux/firmware/qcom/qcom_scm.h b/include/linux/firmware/qcom/qcom_scm.h
+index 5747bd191..0232b90a8 100644
+--- a/include/linux/firmware/qcom/qcom_scm.h
++++ b/include/linux/firmware/qcom/qcom_scm.h
+@@ -194,5 +194,11 @@ int qcom_scm_qtee_invoke_smc(phys_addr_t inbuf, size_t inbuf_size,
+ 			     u64 *result, u64 *response_type);
+ int qcom_scm_qtee_callback_response(phys_addr_t buf, size_t buf_size,
+ 				    u64 *result, u64 *response_type);
++int qcom_scm_qtee_invoke_smc_ffa(u64 handle, u64 in_offset, size_t in_size,
++				 size_t out_size, u64 *result,
++				 u64 *response_type);
++int qcom_scm_qtee_callback_response_ffa(u64 handle, u64 out_offset,
++					size_t out_size, u64 *result,
++					u64 *response_type);
+ 
+ #endif

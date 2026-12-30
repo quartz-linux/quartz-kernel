@@ -1,0 +1,8 @@
+Kernel build and patches for the Quartz board (HP Googlebook 14)
+Copyright (C) 2026 Charlie Hamazato (chardidathing)
+
+The patches are changes to the Linux kernel and are licensed like it: GNU
+General Public License version 2 only. The build scripts and configuration are
+under the same licence. It comes with no warranty. The full text is in the
+LICENSE file. Copyright and authorship notices must be kept, as the licence
+requires.

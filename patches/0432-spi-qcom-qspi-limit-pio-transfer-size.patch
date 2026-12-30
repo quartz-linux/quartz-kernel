@@ -1,0 +1,29 @@
+diff --git a/drivers/spi/spi-qcom-qspi.c b/drivers/spi/spi-qcom-qspi.c
+index e5b7755ae..fce020f2e 100644
+--- a/drivers/spi/spi-qcom-qspi.c
++++ b/drivers/spi/spi-qcom-qspi.c
+@@ -698,6 +698,15 @@ static const struct spi_controller_mem_ops qcom_qspi_mem_ops = {
+ 	.adjust_op_size = qcom_qspi_adjust_op_size,
+ };
+ 
++/*
++ * A PIO transfer's length goes into the 16 bit REQUEST_COUNT field, and
++ * without an iommu there's no DMA to take the longer ones.
++ */
++static size_t qcom_qspi_max_pio_size(struct spi_device *spi)
++{
++	return REQUEST_COUNT_MSK;
++}
++
+ static int qcom_qspi_probe(struct platform_device *pdev)
+ {
+ 	int ret;
+@@ -789,6 +798,8 @@ static int qcom_qspi_probe(struct platform_device *pdev)
+ 	host->handle_err = qcom_qspi_handle_err;
+ 	if (of_property_present(pdev->dev.of_node, "iommus"))
+ 		host->can_dma = qcom_qspi_can_dma;
++	else
++		host->max_transfer_size = qcom_qspi_max_pio_size;
+ 	host->auto_runtime_pm = true;
+ 	host->mem_ops = &qcom_qspi_mem_ops;
+ 

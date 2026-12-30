@@ -1,0 +1,21 @@
+# hp googlebook (quartz): coreboot firmware interfaces and the usb transport for the fingerprint ec
+CONFIG_GOOGLE_FIRMWARE=y
+CONFIG_GOOGLE_CBMEM=m
+CONFIG_GOOGLE_COREBOOT_TABLE=m
+CONFIG_GOOGLE_MEMCONSOLE_COREBOOT=m
+CONFIG_GOOGLE_VPD=m
+# CONFIG_GOOGLE_FRAMEBUFFER_COREBOOT is not set
+CONFIG_CROS_EC_USB=m
+# x86 only, but fedora's config check wants a value for every arch
+# CONFIG_GOOGLE_SMI is not set
+# CONFIG_GOOGLE_MEMCONSOLE_X86_LEGACY is not set
+# nothing autoloads the cpufreq driver on this board, so build it in
+CONFIG_ARM_SCMI_CPUFREQ=y
+CONFIG_CROS_EC_LIGHTBAR=m
+# fedora leaves the video clock controller off. with its node enabled and no
+# driver bound, rpmhpd and gcc never reach sync_state and every rpmh power
+# domain stays at its boot level. the iris video codec needs it too.
+CONFIG_SM_VIDEOCC_8550=m
+# the ti50 security chip rejects the context save the kernel uses for its hmac
+# session null key (tpm error 0x143), and the tpm driver then fails to probe
+# CONFIG_TCG_TPM2_HMAC is not set

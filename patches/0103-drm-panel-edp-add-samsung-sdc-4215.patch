@@ -1,0 +1,20 @@
+drm/panel-edp: add the samsung sdc 0x4215 oled
+
+the hp googlebook's 14 inch 2880x1800 120 hz oled reports edid id SDC 0x4215,
+which isn't in the table, so panel-edp warns at every boot (tainting the
+kernel) and falls back to a 2 s unprepare delay. the model name isn't in
+the edid. the delays are the ones samsung's other atna oleds are driven
+with in panel-samsung-atna33xc20.c: hpd within 200 ms of power, 500 ms
+minimum off time.
+---
+--- a/drivers/gpu/drm/panel/panel-edp.c	2026-12-30 08:46:22.341245888 +1030
++++ b/drivers/gpu/drm/panel/panel-edp.c	2026-12-30 08:46:22.377318050 +1030
+@@ -2203,6 +2203,8 @@
+ 	EDP_PANEL_ENTRY('L', 'G', 'D', 0x0778, &delay_200_500_e200_d200, "134WT1"),
+ 	EDP_PANEL_ENTRY('L', 'G', 'D', 0x07fe, &delay_200_500_e200_d200, "LP116WHA-SPB1"),
+ 
++	EDP_PANEL_ENTRY('S', 'D', 'C', 0x4215, &delay_200_500_e200, "Unknown"),
++
+ 	EDP_PANEL_ENTRY('S', 'H', 'P', 0x1511, &delay_200_500_e50, "LQ140M1JW48"),
+ 	EDP_PANEL_ENTRY('S', 'H', 'P', 0x1523, &delay_80_500_e50, "LQ140M1JW46"),
+ 	EDP_PANEL_ENTRY('S', 'H', 'P', 0x153a, &delay_200_500_e50, "LQ140T1JH01"),

@@ -1,0 +1,20 @@
+diff --git a/arch/arm64/boot/dts/qcom/x1e80100-google-quartz.dts b/arch/arm64/boot/dts/qcom/x1e80100-google-quartz.dts
+index d105601ab..8168753eb 100644
+--- a/arch/arm64/boot/dts/qcom/x1e80100-google-quartz.dts
++++ b/arch/arm64/boot/dts/qcom/x1e80100-google-quartz.dts
+@@ -876,6 +876,15 @@ &apss_watchdog {
+ 	status = "okay";
+ };
+ 
++/*
++ * Nothing drives the crypto engine (the stock kernel leaves it alone too),
++ * and an enabled node without a driver keeps the interconnect providers'
++ * sync_state pending, so their boot-time bandwidth votes never drop.
++ */
++&crypto {
++	status = "disabled";
++};
++
+ &gpi_dma0 {
+ 	status = "okay";
+ };

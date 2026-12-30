@@ -1,0 +1,25 @@
+disable the pmic rtc on quartz
+
+hamoa-pmics.dtsi marks the pmk8550 rtc with qcom,uefi-rtc-info. there are no
+efi variables under coreboot, so rtc-pm8xxx returns -EPROBE_DEFER forever
+and the node sits in devices_deferred. cros-ec-rtc is rtc0 and has the
+wake alarm, so just turn the pmic one off.
+---
+--- a/arch/arm64/boot/dts/qcom/x1e80100-google-quartz.dts	2026-12-30 08:46:22.345204580 +1030
++++ b/arch/arm64/boot/dts/qcom/x1e80100-google-quartz.dts	2026-12-30 08:46:22.377556606 +1030
+@@ -1180,6 +1180,15 @@
+ 	status = "okay";
+ };
+ 
++/*
++ * The PMIC RTC is read-only and its offset lives in a UEFI variable, which
++ * this firmware doesn't have, so the driver would defer forever. The Chrome
++ * EC's RTC keeps the time here.
++ */
++&pmk8550_rtc {
++	status = "disabled";
++};
++
+ &qupv3_0 {
+ 	status = "okay";
+ };
